@@ -92,6 +92,7 @@ function doPost(e) {
       case 'saveOffer':         return json_(saveOfferMaster_(body.token, body.offer));
       case 'deleteOffer':       return json_(deleteOfferMaster_(body.token, body.offerId));
       case 'getOrdersByMobile': return json_(getOrdersByMobile_(body.mobile));
+      case 'saveCustomerFavorites': return json_(saveCustomerFavorites_(body.mobile, body.favorites));
       case 'syncCatalog':       return json_(syncCatalog_(body.products, body.masterProducts, body.masterCategories, body.siteBaseUrl));
       case 'saveProduct':       return json_(saveProductMaster_(body.token, body.product, body.siteBaseUrl));
       case 'toggleNewArrival':  return json_(toggleNewArrival_(body.token, body.productId, body.isNewArrival));
@@ -1786,7 +1787,7 @@ function getOrdersByMobile_(mobile) {
     const em = String(eq.mobile || '').replace(/[^0-9]/g, '').slice(-10);
     return em === cleanMob;
   });
-  return { ok: true, orders: allOrders, enquiries: allEnqs };
+  return { ok: true, orders: allOrders, enquiries: allEnqs, favorites: getFavoritesByMobile_(cleanMob) };
 }
 
 function setup() {
@@ -1797,4 +1798,57 @@ function setup() {
   enquirySheet_();
   productsSheet_();
   getOrCreateMediaFolder_();
+}
+
+
+function favoritesSheet_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sh = ss.getSheetByName('Favorites');
+  if (!sh) {
+    sh = ss.insertSheet('Favorites');
+    sh.appendRow(['Mobile', 'Product IDs (JSON)', 'Updated At']);
+    sh.setFrozenRows(1);
+    sh.getRange(1, 1, 1, 3).setFontWeight('bold').setBackground('#15321e').setFontColor('#ffffff');
+  }
+  return sh;
+}
+
+function getFavoritesByMobile_(mobile) {
+  const cleanMob = String(mobile || '').replace(/[^0-9]/g, '').slice(-10);
+  if (cleanMob.length !== 10) return [];
+  try {
+    const sh = favoritesSheet_();
+    const last = sh.getLastRow();
+    if (last < 2) return [];
+    const rows = sh.getRange(2, 1, last - 1, 2).getValues();
+    for (let i = 0; i < rows.length; i++) {
+      const m = String(rows[i][0] || '').replace(/[^0-9]/g, '').slice(-10);
+      if (m === cleanMob) {
+        const parsed = JSON.parse(String(rows[i][1] || '[]'));
+        return Array.isArray(parsed) ? parsed : [];
+      }
+    }
+  } catch (e) {}
+  return [];
+}
+
+function saveCustomerFavorites_(mobile, favList) {
+  const cleanMob = String(mobile || '').replace(/[^0-9]/g, '').slice(-10);
+  if (cleanMob.length !== 10) return { ok: false, error: 'invalid_mobile' };
+  const arr = Array.isArray(favList) ? favList.map(String) : [];
+  const sh = favoritesSheet_();
+  const last = sh.getLastRow();
+  const nowStr = new Date().toLocaleString('en-IN');
+  if (last >= 2) {
+    const rows = sh.getRange(2, 1, last - 1, 1).getValues();
+    for (let i = 0; i < rows.length; i++) {
+      const m = String(rows[i][0] || '').replace(/[^0-9]/g, '').slice(-10);
+      if (m === cleanMob) {
+        sh.getRange(i + 2, 2, 1, 2).setValues([[JSON.stringify(arr), nowStr]]);
+        return { ok: true, favorites: arr };
+      }
+    }
+  }
+  sh.appendRow([cleanMob, JSON.stringify(arr), nowStr]);
+  return { ok: true, favorites: arr };
 }

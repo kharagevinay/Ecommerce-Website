@@ -409,11 +409,23 @@ async function toggleAutoDeliverSetting(enabled) {
 }
 
 // ==========================================
-// FAVORITES / WISHLIST MANAGEMENT
+// FAVORITES / WISHLIST MANAGEMENT (LOGIN-REQUIRED & PER-MOBILE SYNCED)
 // ==========================================
+let pendingFavoriteProductId = null;
+
+function getFavoritesStorageKey() {
+  const mob = typeof getCustomerSessionMobile === "function" ? getCustomerSessionMobile() : "";
+  return mob ? `riddhi_favorites_${mob}` : "";
+}
+
 function loadFavorites() {
   try {
-    const arr = JSON.parse(localStorage.getItem("riddhi_favorites") || "[]");
+    const key = getFavoritesStorageKey();
+    if (!key) {
+      favorites = [];
+      return;
+    }
+    const arr = JSON.parse(localStorage.getItem(key) || "[]");
     favorites = Array.isArray(arr) ? arr : [];
   } catch (e) {
     favorites = [];
@@ -422,30 +434,45 @@ function loadFavorites() {
 
 function saveFavorites() {
   try {
-    localStorage.setItem("riddhi_favorites", JSON.stringify(favorites));
+    const mob = typeof getCustomerSessionMobile === "function" ? getCustomerSessionMobile() : "";
+    const key = getFavoritesStorageKey();
+    if (!key || !mob) return;
+    localStorage.setItem(key, JSON.stringify(favorites));
+    if (typeof APPS_SCRIPT_URL !== "undefined" && APPS_SCRIPT_URL) {
+      callScript({ action: "saveCustomerFavorites", mobile: mob, favorites: favorites }).catch(() => {});
+    }
   } catch (e) {
     console.warn("Could not save favorites", e);
   }
 }
 
 function isProductFavorite(productId) {
+  if (typeof getCustomerSessionMobile === "function" && !getCustomerSessionMobile()) return false;
   return favorites.includes(productId);
 }
 
 function updateFavoritesBadge() {
   const badge = document.getElementById("navFavCount");
   if (!badge) return;
-  const validCount = favorites.filter(id => PRODUCTS.some(p => p.id === id)).length;
+  const mob = typeof getCustomerSessionMobile === "function" ? getCustomerSessionMobile() : "";
+  const validCount = mob ? favorites.filter(id => PRODUCTS.some(p => p.id === id)).length : 0;
   if (validCount > 0) {
     badge.innerText = validCount;
     badge.classList.remove("d-none");
   } else {
+    badge.innerText = "0";
     badge.classList.add("d-none");
   }
 }
 
 function toggleFavorite(productId, event) {
   if (event) event.stopPropagation();
+  const mob = typeof getCustomerSessionMobile === "function" ? getCustomerSessionMobile() : "";
+  if (!mob) {
+    pendingFavoriteProductId = productId;
+    openCustomerMobileLoginModal();
+    return;
+  }
   const idx = favorites.indexOf(productId);
   if (idx > -1) {
     favorites.splice(idx, 1);
@@ -476,6 +503,11 @@ function updateModalFavoriteButton() {
 }
 
 function openFavoritesView() {
+  const mob = typeof getCustomerSessionMobile === "function" ? getCustomerSessionMobile() : "";
+  if (!mob) {
+    openCustomerMobileLoginModal();
+    return;
+  }
   hideAllViews();
   const fv = document.getElementById("favoritesView");
   if (fv) {
@@ -528,12 +560,56 @@ function getCustomerSessionMobile() {
   return "";
 }
 
+function cacheCustomerNameForMobile(mob, name) {
+  const cleanMob = String(mob || "").replace(/[^0-9]/g, "").slice(-10);
+  const cleanName = String(name || "").trim();
+  if (cleanMob.length === 10 && cleanName) {
+    try { localStorage.setItem(`riddhi_cust_name_${cleanMob}`, cleanName); } catch (e) {}
+  }
+}
+
+function resolveCustomerDisplayName(mob) {
+  const cleanMob = String(mob || "").replace(/[^0-9]/g, "").slice(-10);
+  if (!cleanMob) return "";
+  try {
+    const cached = localStorage.getItem(`riddhi_cust_name_${cleanMob}`);
+    if (cached && cached.trim()) return cached.trim();
+  } catch (e) {}
+  try {
+    const saved = getSavedCustomer();
+    if (saved && saved.name && String(saved.name).trim()) {
+      const n = String(saved.name).trim();
+      cacheCustomerNameForMobile(cleanMob, n);
+      return n;
+    }
+  } catch (e) {}
+  try {
+    const orders = getLocalOrders();
+    const matchedOrd = orders.find(o => o && o.customer && String(o.customer.mobile || "").replace(/[^0-9]/g, "").slice(-10) === cleanMob && o.customer.name);
+    if (matchedOrd && matchedOrd.customer.name) {
+      const n = String(matchedOrd.customer.name).trim();
+      cacheCustomerNameForMobile(cleanMob, n);
+      return n;
+    }
+  } catch (e) {}
+  try {
+    const enqs = JSON.parse(localStorage.getItem("riddhi_enquiries") || "[]");
+    const matchedEnq = Array.isArray(enqs) ? enqs.find(q => q && String(q.mobile || "").replace(/[^0-9]/g, "").slice(-10) === cleanMob && q.customerName) : null;
+    if (matchedEnq && matchedEnq.customerName) {
+      const n = String(matchedEnq.customerName).trim();
+      cacheCustomerNameForMobile(cleanMob, n);
+      return n;
+    }
+  } catch (e) {}
+  return "";
+}
+
 function updateCustomerAccountUI() {
   const mob = getCustomerSessionMobile();
   const navBtn = document.getElementById("navCustAccountBtn");
-  const navLbl = document.getElementById("navCustAccountLabel");
   const sideOut = document.getElementById("sidebarCustLoggedOutView");
   const sideIn = document.getElementById("sidebarCustLoggedInView");
+  const sideName = document.getElementById("sidebarCustNameDisplay");
   const sideMob = document.getElementById("sidebarCustMobileDisplay");
   const drwTxt = document.getElementById("drawerCustStatusText");
   const drwLoginBtn = document.getElementById("drawerCustLoginBtn");
@@ -541,23 +617,27 @@ function updateCustomerAccountUI() {
 
   if (mob) {
     const fmtMob = `+91 ${mob.slice(0, 5)} ${mob.slice(5)}`;
+    const custName = resolveCustomerDisplayName(mob);
     if (navBtn) {
-      navBtn.className = "btn btn-success btn-sm px-2 py-1 d-flex align-items-center gap-1 rounded-pill";
-      navBtn.title = `Logged in: ${fmtMob} (Click to view Orders/Enquiries)`;
+      navBtn.className = "btn btn-success rounded-circle";
+      navBtn.title = custName ? `${custName} (${fmtMob})` : `Logged in: ${fmtMob}`;
     }
-    if (navLbl) navLbl.textContent = mob;
+    const hdrName = document.getElementById("headerProfileNameText");
+    const hdrMob = document.getElementById("headerProfileMobileText");
+    if (hdrName) hdrName.textContent = custName || "Customer";
+    if (hdrMob) hdrMob.textContent = fmtMob;
     if (sideOut) sideOut.classList.add("d-none");
     if (sideIn) sideIn.classList.remove("d-none");
+    if (sideName) sideName.textContent = custName || "Customer";
     if (sideMob) sideMob.textContent = fmtMob;
-    if (drwTxt) drwTxt.innerHTML = `<i class="bi bi-check-circle-fill text-success me-1"></i>Synced: <strong>${esc(fmtMob)}</strong>`;
+    if (drwTxt) drwTxt.innerHTML = `<i class="bi bi-check-circle-fill text-success me-1"></i>${custName ? `<strong>${esc(custName)}</strong> • ` : ""}<strong>${esc(fmtMob)}</strong>`;
     if (drwLoginBtn) drwLoginBtn.classList.add("d-none");
     if (drwLogoutBtn) drwLogoutBtn.classList.remove("d-none");
   } else {
     if (navBtn) {
-      navBtn.className = "btn btn-outline-dark btn-sm px-2 py-1 d-flex align-items-center gap-1 rounded-pill";
+      navBtn.className = "btn btn-outline-dark rounded-circle";
       navBtn.title = "Customer Mobile Login";
     }
-    if (navLbl) navLbl.textContent = mob;
     if (sideOut) sideOut.classList.remove("d-none");
     if (sideIn) sideIn.classList.add("d-none");
     if (drwTxt) drwTxt.textContent = "Login with mobile no. to load orders from all devices";
@@ -576,9 +656,18 @@ function handleCustomerAccountBtnClick(ev) {
   const mob = getCustomerSessionMobile();
   if (mob) {
     const dd = document.getElementById("headerProfileDropdown");
+    const nameTxt = document.getElementById("headerProfileNameText");
     const mobTxt = document.getElementById("headerProfileMobileText");
+    const custName = resolveCustomerDisplayName(mob);
+    if (nameTxt) nameTxt.textContent = custName || "Customer";
     if (mobTxt) mobTxt.textContent = `+91 ${mob.slice(0, 5)} ${mob.slice(5)}`;
     if (dd) dd.classList.toggle("d-none");
+    if (!custName && typeof refreshMyOrderStatuses === "function") {
+      refreshMyOrderStatuses(true).then(() => {
+        const refreshedName = resolveCustomerDisplayName(mob);
+        if (nameTxt && refreshedName) nameTxt.textContent = refreshedName;
+      });
+    }
   } else {
     openCustomerMobileLoginModal();
   }
@@ -626,7 +715,6 @@ async function submitCustomerMobileLogin(e) {
   try {
     localStorage.setItem("riddhi_customer_mobile_session", digits);
     localStorage.removeItem("riddhi_customer_logged_out");
-    // Reset any prior clear-history filter so all previous orders & enquiries for this mobile load immediately!
     localStorage.removeItem("riddhi_orders_cleared_at");
     localStorage.removeItem("riddhi_enquiries_cleared_at");
 
@@ -634,24 +722,42 @@ async function submitCustomerMobileLogin(e) {
     savedCust.mobile = digits;
     localStorage.setItem("riddhi_customer", JSON.stringify(savedCust));
 
+    // Load favorites saved under this mobile number & add pending favorite if user clicked heart before login
+    loadFavorites();
+    const hadPendingFav = !!pendingFavoriteProductId;
+    if (pendingFavoriteProductId) {
+      if (!favorites.includes(pendingFavoriteProductId)) {
+        favorites.push(pendingFavoriteProductId);
+      }
+      saveFavorites();
+      pendingFavoriteProductId = null;
+    }
+    updateFavoritesBadge();
+    refreshAllProductViews();
+    updateModalFavoriteButton();
+
     updateCustomerAccountUI();
     await refreshMyOrderStatuses(true);
+    updateCustomerAccountUI();
 
     const modalEl = document.getElementById("customerMobileLoginModal");
     if (modalEl) bootstrap.Modal.getOrCreateInstance(modalEl).hide();
 
-    const oc = document.getElementById("myOrdersOffcanvas");
-    if (oc) bootstrap.Offcanvas.getOrCreateInstance(oc).show();
+    if (!hadPendingFav) {
+      const oc = document.getElementById("myOrdersOffcanvas");
+      if (oc) bootstrap.Offcanvas.getOrCreateInstance(oc).show();
+    }
   } finally {
     if (btn) {
       btn.disabled = false;
-      btn.innerHTML = `<i class="bi bi-check2-circle me-1"></i> Login &amp; Sync`;
+      btn.innerHTML = `<i class="bi bi-shield-check me-1"></i> Login`;
     }
   }
 }
 
 function logoutCustomerMobileSession() {
   try {
+    localStorage.removeItem("riddhi_favorites");
     localStorage.removeItem("riddhi_customer_mobile_session");
     localStorage.removeItem("riddhi_customer");
     localStorage.removeItem("riddhi_orders");
@@ -661,9 +767,17 @@ function logoutCustomerMobileSession() {
     sessionStorage.removeItem("riddhi_orders");
     sessionStorage.removeItem("riddhi_enquiries");
   } catch (e) {}
+  favorites = [];
+  pendingFavoriteProductId = null;
+  updateFavoritesBadge();
+  refreshAllProductViews();
+  updateModalFavoriteButton();
   updateCustomerAccountUI();
   renderMyOrders();
   renderCustomerMyEnquiriesTab();
+  if (document.getElementById("favoritesView") && !document.getElementById("favoritesView").classList.contains("d-none")) {
+    navigateTo("home");
+  }
 }
 
 // ==========================================
@@ -1360,6 +1474,7 @@ async function submitOverStockEnquiry(e) {
   };
 
   try {
+    cacheCustomerNameForMobile(mobile, custName);
     localStorage.setItem("riddhi_customer_mobile_session", mobile);
     localStorage.removeItem("riddhi_customer_logged_out");
     localStorage.removeItem("riddhi_enquiries_cleared_at");
@@ -1759,7 +1874,7 @@ function submitCustomerDetails(e) {
 
   const customerObj = { name, mobile, address, city, pincode };
   localStorage.setItem("riddhi_customer", JSON.stringify(customerObj));
-  if (customerObj.mobile) { localStorage.setItem("riddhi_customer_mobile_session", customerObj.mobile); updateCustomerAccountUI(); }
+  if (customerObj.mobile) { cacheCustomerNameForMobile(customerObj.mobile, customerObj.name); localStorage.setItem("riddhi_customer_mobile_session", customerObj.mobile); updateCustomerAccountUI(); }
   pendingCustomerObj = customerObj;
 
   customerModalInstance.hide();
@@ -2263,8 +2378,11 @@ async function refreshMyOrderStatuses(forceReplace = false) {
           if (mergedArr.length > 0 && mergedArr[0].customer) {
             const latestC = mergedArr[0].customer;
             const curC = getSavedCustomer() || {};
-            if (!curC.name && latestC.name) {
-              localStorage.setItem("riddhi_customer", JSON.stringify({ ...latestC, mobile: lookupMob }));
+            if (latestC.name) {
+              cacheCustomerNameForMobile(lookupMob, latestC.name);
+              if (!curC.name) {
+                localStorage.setItem("riddhi_customer", JSON.stringify({ ...latestC, mobile: lookupMob }));
+              }
             }
           }
         }
@@ -2283,7 +2401,31 @@ async function refreshMyOrderStatuses(forceReplace = false) {
           });
           const mergedEqs = Object.values(eqMap).sort((a, b) => (Number(b.timestamp) || 0) - (Number(a.timestamp) || 0));
           localStorage.setItem("riddhi_enquiries", JSON.stringify(mergedEqs));
+          const curC2 = getSavedCustomer() || {};
+          if (mergedEqs.length > 0 && mergedEqs[0].customerName) {
+            cacheCustomerNameForMobile(lookupMob, mergedEqs[0].customerName);
+            if (!curC2.name) {
+              localStorage.setItem("riddhi_customer", JSON.stringify({ ...curC2, name: mergedEqs[0].customerName, mobile: lookupMob }));
+            }
+          }
         }
+        if (Array.isArray(mobRes.favorites) && mobRes.favorites.length > 0) {
+          loadFavorites();
+          let favMerged = false;
+          mobRes.favorites.forEach(fid => {
+            if (fid && !favorites.includes(fid)) {
+              favorites.push(fid);
+              favMerged = true;
+            }
+          });
+          if (favMerged) {
+            try { localStorage.setItem(`riddhi_favorites_${lookupMob}`, JSON.stringify(favorites)); } catch (e) {}
+          }
+          updateFavoritesBadge();
+          refreshAllProductViews();
+          updateModalFavoriteButton();
+        }
+        updateCustomerAccountUI();
         renderMyOrders();
         if (activeCustomerTab === "enquiries") renderCustomerMyEnquiriesTab();
       }
@@ -3494,3 +3636,27 @@ function exportOrdersCsv() {
   a.remove();
   URL.revokeObjectURL(url);
 }
+
+
+// ==========================================
+// CROSS-PAGE CUSTOMER LOGIN / LOGOUT PERSISTENCE (v47)
+// ==========================================
+window.addEventListener("pageshow", () => {
+  if (typeof loadFavorites === "function") loadFavorites();
+  if (typeof updateFavoritesBadge === "function") updateFavoritesBadge();
+  if (typeof refreshAllProductViews === "function") refreshAllProductViews();
+  if (typeof updateCustomerAccountUI === "function") updateCustomerAccountUI();
+  if (typeof renderMyOrders === "function") renderMyOrders();
+});
+
+window.addEventListener("focus", () => {
+  if (typeof updateCustomerAccountUI === "function") updateCustomerAccountUI();
+});
+
+window.addEventListener("storage", (e) => {
+  if (!e || !e.key || e.key === "riddhi_customer_mobile_session" || e.key === "riddhi_customer_logged_out" || e.key === "riddhi_customer") {
+    if (typeof updateCustomerAccountUI === "function") updateCustomerAccountUI();
+    if (typeof renderMyOrders === "function") renderMyOrders();
+    if (typeof renderCustomerMyEnquiriesTab === "function") renderCustomerMyEnquiriesTab();
+  }
+});
